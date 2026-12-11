@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Тайный Санта</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:#12372a;color:#222;font:16px/1.5 system-ui,sans-serif;padding:24px 16px}
+main{max-width:560px;margin:0 auto;background:#fffaf0;border-radius:18px;padding:24px;border-top:10px solid #c0392b}
+h1{margin:0 0 4px;color:#c0392b}
+h2{font-size:18px;margin:24px 0 8px}
+label{display:block;margin:12px 0 4px;font-weight:600}
+input,select,textarea{width:100%;padding:10px;border:1px solid #ccc;border-radius:8px;font:inherit;background:#fff;color:#222}
+button{padding:10px 16px;border:0;border-radius:8px;background:#c0392b;color:#fff;font:inherit;cursor:pointer}
+button.alt{background:#e8e0d0;color:#222}
+.big{width:100%;margin-top:20px;font-size:18px}
+.card{border:1px solid #e3d9c6;border-radius:12px;padding:12px;margin-bottom:10px}
+.card input{margin-bottom:8px}
+.row{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.row span{flex:1;overflow-wrap:anywhere}
+.error{color:#c0392b;font-weight:600}
+.muted{color:#6b6458;font-size:14px}
+.reveal{text-align:center}
+.name{font-size:32px;font-weight:700;color:#c0392b;margin:8px 0;overflow-wrap:anywhere}
+.pre{white-space:pre-wrap;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>🎅 Тайный Санта</h1>
+
+<section id="setup" hidden>
+  <p class="muted">Заполните поля, проведите жеребьёвку и отправьте каждому его личную ссылку.</p>
+  <label for="title">Название игры</label>
+  <input id="title">
+  <label for="budget">Бюджет подарка</label>
+  <input id="budget">
+  <label for="date">Когда обмениваемся</label>
+  <input id="date">
+
+  <h2>Участники (минимум 3)</h2>
+  <div id="people"></div>
+  <button type="button" class="alt" id="addPerson">+ Участник</button>
+
+  <h2>Кто не дарит друг другу</h2>
+  <p class="muted">Необязательно. Например, пары.</p>
+  <div id="exclusions"></div>
+  <button type="button" class="alt" id="addExclusion">+ Исключение</button>
+
+  <button type="button" class="big" id="draw">Провести жеребьёвку</button>
+  <p class="error" id="error" role="alert"></p>
+
+  <div id="result" hidden>
+    <h2>Личные ссылки</h2>
+    <p class="muted">Отправьте каждому только его ссылку и не открывайте чужие. Повторная жеребьёвка меняет пары, поэтому после рассылки не запускайте её снова.</p>
+    <div id="links"></div>
+  </div>
+</section>
+
+<section id="view" class="reveal" hidden>
+  <p id="hello"></p>
+  <button type="button" class="big" id="open">🎁 Узнать, кому я дарю</button>
+  <div id="secret" hidden>
+    <p>Вы дарите подарок:</p>
+    <div class="name" id="target"></div>
+    <p class="pre" id="wish"></p>
+    <p class="muted pre" id="info"></p>
+  </div>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const STORE = 'santa-draft';
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+// Скрывает пару от случайного взгляда. Это не настоящее шифрование.
+function encode(data) {
+  const bytes = new TextEncoder().encode(JSON.stringify(data));
+  const key = crypto.getRandomValues(new Uint8Array(8));
+  const out = [...key, ...bytes.map((b, i) => b ^ key[i % 8])];
+  return btoa(String.fromCharCode(...out)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function decode(text) {
+  const raw = atob(text.replace(/-/g, '+').replace(/_/g, '/'));
+  const all = Uint8Array.from(raw, c => c.charCodeAt(0));
+  const bytes = all.slice(8).map((b, i) => b ^ all[i % 8]);
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+function randomInt(n) {
+  const limit = Math.floor(4294967296 / n) * n;
+  const box = new Uint32Array(1);
+  do crypto.getRandomValues(box); while (box[0] >= limit);
+  return box[0] % n;
+}
+
+// Все участники встают в один круг: никто не тянет себя и нет взаимных пар.
+function makePairs(count, banned) {
+  const order = [...Array(count).keys()];
+  for (let attempt = 0; attempt < 20000; attempt++) {
+    for (let i = count - 1; i > 0; i--) {
+      const j = randomInt(i + 1);
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    if (order.every((p, i) => !banned.has(p + ':' + order[(i + 1) % count]))) {
+      const pairs = [];
+      order.forEach((p, i) => pairs[p] = order[(i + 1) % count]);
+      return pairs;
+    }
+  }
+  return null;
+}
+
+let links = [];
+
+function readForm() {
+  return {
+    title: $('title').value, budget: $('budget').value, date: $('date').value,
+    people: [...$('people').children].map(c => ({
+      name: c.querySelector('input').value, wish: c.querySelector('textarea').value })),
+    exclusions: [...$('exclusions').children].map(r => [...r.querySelectorAll('select')].map(s => s.value))
+  };
+}
+function save() {
+  try { localStorage.setItem(STORE, JSON.stringify({ ...readForm(), links })); } catch (e) {}
+}
+function resetResult() {
+  links = [];
+  $('result').hidden = true;
+  $('error').textContent = '';
+}
+function changed() { resetResult(); refreshSelects(); save(); }
+
+function names() { return readForm().people.map(p => p.name.trim()).filter(Boolean); }
+
+function refreshSelects() {
+  const list = names();
+  document.querySelectorAll('#exclusions select').forEach(select => {
+    const current = select.value;
+    select.replaceChildren(new Option('— выберите —', ''), ...list.map(n => new Option(n, n)));
+    select.value = list.includes(current) ? current : '';
+  });
+}
+
+function addPerson(data = {}) {
+  const card = el('div', { className: 'card' });
+  const name = el('input', { placeholder: 'Имя', value: data.name || '', ariaLabel: 'Имя' });
+  const wish = el('textarea', { placeholder: 'Пожелания (необязательно)', value: data.wish || '', rows: 2, ariaLabel: 'Пожелания' });
+  const remove = el('button', { type: 'button', className: 'alt', textContent: 'Убрать', onclick: () => { card.remove(); changed(); } });
+  card.append(name, wish, remove);
+  $('people').append(card);
+}
+
+function addExclusion(pair = []) {
+  const row = el('div', { className: 'row' });
+  const a = el('select', { ariaLabel: 'Первый участник' });
+  const b = el('select', { ariaLabel: 'Второй участник' });
+  const remove = el('button', { type: 'button', className: 'alt', textContent: '✕', ariaLabel: 'Убрать исключение', onclick: () => { row.remove(); changed(); } });
+  row.append(a, b, remove);
+  $('exclusions').append(row);
+  refreshSelects();
+  a.value = pair[0] || '';
+  b.value = pair[1] || '';
+}
+
+function showLinks() {
+  $('links').replaceChildren(...links.map(({ name, url }) => {
+    const button = el('button', { type: 'button', textContent: 'Копировать' });
+    button.onclick = async () => {
+      try { await navigator.clipboard.writeText(url); button.textContent = 'Скопировано ✓'; }
+      catch (e) { prompt('Скопируйте ссылку:', url); }
+    };
+    return el('div', { className: 'row' }, el('span', { textContent: name }), button);
+  }));
+  $('result').hidden = !links.length;
+}
+
+function draw() {
+  resetResult();
+  const form = readForm();
+  const people = form.people
+    .map(p => ({ name: p.name.trim(), wish: p.wish.trim() }))
+    .filter(p => p.name || p.wish);
+  const lower = people.map(p => p.name.toLowerCase());
+  const fail = text => { $('error').textContent = text; save(); };
+
+  if (people.some(p => !p.name)) return fail('У кого-то есть пожелания, но нет имени.');
+  if (people.length < 3) return fail('Нужно минимум 3 участника.');
+  if (new Set(lower).size !== lower.length) return fail('Имена повторяются. Добавьте фамилию или прозвище.');
+
+  const banned = new Set();
+  for (const [a, b] of form.exclusions) {
+    const i = people.findIndex(p => p.name === a), j = people.findIndex(p => p.name === b);
+    if (i >= 0 && j >= 0) banned.add(i + ':' + j).add(j + ':' + i);
+  }
+  const pairs = makePairs(people.length, banned);
+  if (!pairs) return fail('Не получилось составить пары. Уберите часть исключений.');
+
+  const base = location.href.split('#')[0];
+  links = people.map((p, i) => {
+    const t = people[pairs[i]];
+    return { name: p.name, url: base + '#s=' + encode({
+      f: p.name, n: t.name, w: t.wish,
+      g: form.title.trim(), b: form.budget.trim(), d: form.date.trim() }) };
+  });
+  showLinks();
+  save();
+  if (location.protocol === 'file:') $('error').textContent = 'Страница открыта с компьютера: эти ссылки у друзей не откроются. Сначала выложите её на сайт.';
+}
+
+function showSecret(data) {
+  $('view').hidden = false;
+  $('hello').textContent = 'Привет, ' + data.f + '!' + (data.g ? ' Игра «' + data.g + '».' : '');
+  $('target').textContent = data.n;
+  $('wish').textContent = data.w ? 'Пожелания: ' + data.w : '';
+  $('info').textContent = [data.b && 'Бюджет: ' + data.b, data.d && 'Обмен: ' + data.d].filter(Boolean).join('\n');
+  $('open').onclick = () => { $('open').hidden = true; $('secret').hidden = false; };
+}
+
+function showSetup() {
+  $('setup').hidden = false;
+  let draft = {};
+  try { draft = JSON.parse(localStorage.getItem(STORE)) || {}; } catch (e) {}
+  for (const id of ['title', 'budget', 'date']) $(id).value = draft[id] || '';
+  (draft.people || [{}, {}, {}]).forEach(addPerson);
+  (draft.exclusions || []).forEach(addExclusion);
+  links = draft.links || [];
+  showLinks();
+
+  $('setup').addEventListener('input', changed);
+  $('addPerson').onclick = () => { addPerson(); changed(); };
+  $('addExclusion').onclick = () => { addExclusion(); changed(); };
+  $('draw').onclick = draw;
+}
+
+window.addEventListener('hashchange', () => location.reload());
+if (location.hash.startsWith('#s=')) {
+  try { showSecret(decode(location.hash.slice(3))); }
+  catch (e) {
+    $('view').hidden = false;
+    $('open').hidden = true;
+    $('hello').textContent = 'Ссылка повреждена. Попросите организатора отправить её ещё раз.';
+  }
+} else showSetup();
+</script>
+</body>
+</html>
